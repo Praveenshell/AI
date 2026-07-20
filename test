@@ -1,0 +1,604 @@
+pipeline {
+    agent {
+        kubernetes {
+            defaultContainer 'agent-with-packages'
+            yaml '''
+apiVersion: v1
+kind: Pod
+spec:
+  serviceAccountName: jenkins-agent
+  containers:
+  - name: jnlp
+    image: 030838425818.dkr.ecr.eu-central-1.amazonaws.com/jenkins-agent:latest
+  - name: agent-with-packages
+    image: 030838425818.dkr.ecr.eu-central-1.amazonaws.com/agent-with-packages:latest
+    resources:
+      limits:
+        memory: 2Gi
+        cpu: "2"
+      requests:
+        memory: 1Gi
+        cpu: "1"
+  restartPolicy: Never
+'''
+        }
+    }
+    options {
+        ansiColor('xterm')
+    }
+    environment {
+        AWS_ACCOUNT_ID = '463470979106'
+        ROLE_NAME = 'terraform-cross-account-role'
+        REGION = 'eu-central-1'
+        BB_ACC_KEY = 'BB_ACCESS_KEY'
+        BB_ACCESS_KEY = 'BB_ACCESS_KEY'
+        BB_REPO_URL = 'ssh://git@bitbucket.org/Skyteamusergroup/retro-infra.git'
+        BRANCH = 'stage'
+        WORKING_DIR_parameter = 'parameters'
+        VERACODE_API_ID = 'VERACODE_API_ID'
+        VERACODE_API_KEY = 'VERACODE_API_KEY'
+        DOCKERFILE = '/home/jenkins/agent/workspace/kaniko/Dockerfile'
+        VAR_FILE = 'stage.tfvars'
+        CLUSTER_NAME = 'tf-retro-stage-eks'
+    }
+    stages {
+        stage('Setup Backend') {
+            steps {
+				script {
+				    WORKING_DIR_MAIN = 'retro-infra'
+					echo "WORKING_DIR_MAIN: ${WORKING_DIR_MAIN}"
+					WORKING_DIR_PARAMETER = 'retro-infra/parameters'
+					echo "WORKING_DIR_PARAMETER: ${WORKING_DIR_PARAMETER}"
+					WORKING_DIR_APP_PARAMETER = 'retro-infra/parameters/application_parameter'
+					echo "WORKING_DIR_APP_PARAMETER: ${WORKING_DIR_APP_PARAMETER}"
+				 	WORKING_DIR_DEPLOY = 'retro-infra/deployment'
+					echo "WORKING_DIR_DEPLOY: ${WORKING_DIR_DEPLOY}"
+					WORKING_DIR_KIBANA = 'retro-infra/kibana'
+					echo "WORKING_DIR_KIBANA: ${WORKING_DIR_KIBANA}"
+				//	WORKING_DIR_API_PARAMETER = 'parameters/application_parameters'
+				// 	echo "WORKING_DIR_API_PARAMETER: ${WORKING_DIR_API_PARAMETER}"
+                }
+            }
+        }
+        stage('Bitbucket Checkout') {
+            steps {
+                script {
+                    git branch: "${BRANCH}",
+                        credentialsId: "${BB_ACCESS_KEY}",
+                        url: "${BB_REPO_URL}"
+                    sh "ls -lat"
+                    sh "pwd"
+                    sh "cd retro-infra"
+                    sh "ls -lat"
+                }
+            }
+        }
+//         stage('install from s3') {
+//           steps {
+//         withAWS(region:"eu-central-1") {
+//           s3Download bucket: 'tf-api-mig-dev', file: 'README.md', path: 'README.md'
+//         sh "ls -lat"
+//         sh "kubectl version --client"
+//		   sh "eksctl version"
+            
+//         }
+// 	  }
+//     }
+
+///////
+
+
+//   BLOCK 2 Start
+
+         stage('plan Terraform for IAM') {
+           steps {
+		        dir ("${WORKING_DIR_MAIN}"){
+		         script {
+				 	sh 'export TF_LOG="DEBUG"'
+				 	sh 'terraform plan -target=aws_iam_policy.additional -var-file=${VAR_FILE}'
+                     }
+		        }
+             }
+         }
+         stage('apply Terraform for IAM') {
+           steps {
+		        dir ("${WORKING_DIR_MAIN}"){
+		      timeout(time: 15, unit: "MINUTES") {
+	                input message: 'Do you want to approve the deployment?', ok: 'Yes'
+	            }
+		         script {
+				 	sh 'export TF_LOG="DEBUG"'
+				 	sh 'terraform destroy -target=aws_iam_policy.additional -var-file=${VAR_FILE} -auto-approve'
+                     }
+		        }
+             }
+         }
+// BLOCK 2 END
+// Block 3 Start
+
+        stage('plan Terraform for EKS') {
+          steps {
+		        dir ("${WORKING_DIR_MAIN}"){
+		         script {
+					sh 'export TF_LOG="DEBUG"'
+					sh 'terraform plan -target=module.eks -var-file=${VAR_FILE}'
+                    }
+		        }
+            }
+        }
+        
+        stage('apply Terraform for EKS') {
+          steps {
+		        dir ("${WORKING_DIR_MAIN}"){
+		          timeout(time: 15, unit: "MINUTES") {
+	                input message: 'Do you want to approve the deployment?', ok: 'Yes'
+	            }  
+		         script {
+					//sh 'export TF_LOG="DEBUG"'
+					sh 'terraform destroy -target=module.eks -var-file=${VAR_FILE} -auto-approve'
+                    }
+		        }
+            }
+        }
+// BLOCK 3 END
+
+//BLOCK 4 START
+
+         stage('plan & apply Terraform for EKS-SG-Rules') {
+           steps {
+		        dir ("${WORKING_DIR_MAIN}"){
+		         script {
+				 	sh 'export TF_LOG="DEBUG"'
+				 	sh 'terraform plan -target=aws_security_group_rule.allow_http -var-file=${VAR_FILE}'
+				 	sh 'terraform plan -target=aws_security_group_rule.allow_https -var-file=${VAR_FILE}'
+				 	sh 'terraform plan -target=aws_security_group_rule.allow_custom -var-file=${VAR_FILE}'
+				 	sh 'terraform apply -target=aws_security_group_rule.allow_http -var-file=${VAR_FILE} -auto-approve'
+				 	sh 'terraform apply -target=aws_security_group_rule.allow_https -var-file=${VAR_FILE} -auto-approve'
+				 	sh 'terraform apply -target=aws_security_group_rule.allow_custom -var-file=${VAR_FILE} -auto-approve'
+                     }
+		        }
+             }
+         }
+         stage('plan & apply Terraform for cluster parameter') {
+           steps {
+		        dir ("${WORKING_DIR_MAIN}"){
+		         script {
+				 	sh 'export TF_LOG="DEBUG"'
+				 	sh 'terraform plan -target=aws_ssm_parameter.cluster_connect_details -var-file=${VAR_FILE}'
+				 	sh 'terraform destroy -target=aws_ssm_parameter.cluster_connect_details -var-file=${VAR_FILE} -auto-approve'
+                     }
+		        }
+             }
+         }
+        
+         stage('plan Terraform for namespace') {
+           steps {
+		        dir ("${WORKING_DIR_MAIN}"){
+		         script {
+				 	sh 'export TF_LOG="DEBUG"'
+				 	sh 'terraform destroy -target=aws_security_group.db_sg -auto-approve'
+				 	sh 'terraform plan -target=module.namespaces -var-file=${VAR_FILE}'
+                     }
+		        }
+             }
+         }
+         stage('apply Terraform for namespace') {
+           steps {
+		        dir ("${WORKING_DIR_MAIN}"){
+		         timeout(time: 15, unit: "MINUTES") {
+	                input message: 'Do you want to approve the deployment?', ok: 'Yes'
+	            } 
+		         script {
+				 	sh 'terraform destroy -target=module.namespaces -var-file=${VAR_FILE} -auto-approve'
+                     }
+		        }
+             }
+         }
+         stage('plan Terraform for metric server') {
+           steps {
+		        
+		         script {
+				 	sh 'export TF_LOG="DEBUG"'
+				           dir ("${WORKING_DIR_MAIN}"){
+				 	sh 'terraform plan  -target=module.eks_metrics -var-file=${VAR_FILE}'
+				 	sh 'terraform apply -target=module.eks_metrics -var-file=${VAR_FILE} -auto-approve'
+                     }
+		         }
+         }
+     }
+     stage('apply Terraform for metric server') {
+           steps {
+		           timeout(time: 15, unit: "MINUTES") {
+	                input message: 'Do you want to approve the deployment?', ok: 'Yes'
+	            } 
+		         script {
+		              dir ("${WORKING_DIR_MAIN}"){
+				 	sh 'export TF_LOG="DEBUG"'
+				 	sh 'terraform destroy -target=module.eks_metrics -var-file=${VAR_FILE} -auto-approve'
+                     }
+		         }
+         }
+     }
+         stage('plan Terraform for fluent-bit cm') {
+           steps {
+		        
+		         script {
+				 	sh 'export TF_LOG="DEBUG"'
+				           dir ("${WORKING_DIR_MAIN}"){
+				 	sh 'terraform plan  -target=kubernetes_config_map.fluentbit_config -var-file=${VAR_FILE}'
+				 	sh 'terraform destroy -target=module.eks_metrics -var-file=${VAR_FILE} -auto-approve'
+                     }
+		         }
+         }
+     }
+     stage('apply Terraform for fluent-bit cm') {
+           steps {
+		           timeout(time: 15, unit: "MINUTES") {
+	                input message: 'Do you want to approve the deployment?', ok: 'Yes'
+	            } 
+		         script {
+		              dir ("${WORKING_DIR_MAIN}"){
+				 	sh 'export TF_LOG="DEBUG"'
+				 	sh 'terraform destroy -target=kubernetes_config_map.fluentbit_config -var-file=${VAR_FILE} -auto-approve'
+                     }
+	         }
+         }
+     }
+    
+    
+         stage('plan Terraform for Trust store') {
+           steps {
+		        dir ("${WORKING_DIR_MAIN}"){
+	       script {
+				/sh 'export TF_LOG="DEBUG"'
+				 	sh 'terraform destroy -target=aws_security_group.db_sg -auto-approve'
+				 	sh 'terraform plan -target=module.trust_store -var-file=${VAR_FILE}'
+                     }
+             }
+         }
+         stage('apply Terraform for Trust store') {
+           steps {
+		        dir ("${WORKING_DIR_MAIN}"){
+		     timeout(time: 15, unit: "MINUTES") {
+	                input message: 'Do you want to approve the deployment?', ok: 'Yes'
+	            } 
+		         script {
+				 	sh 'terraform destroy -target=module.trust_store -var-file=${VAR_FILE} -auto-approve'
+                     }
+             }
+        }
+    }
+}
+// BLOCK 5
+
+         stage('plan Terraform for NLB') {
+           steps {
+		        dir ("${WORKING_DIR_MAIN}"){
+		         script {
+				 	sh 'export TF_LOG="DEBUG"'
+				 	sh 'terraform destroy -target=aws_security_group.db_sg -auto-approve'
+				 	sh 'terraform plan -target=module.nlb -var-file=${VAR_FILE}'
+                     }
+		        }
+             }
+         }
+         stage('apply Terraform for NLB') {
+           steps {
+		        dir ("${WORKING_DIR_MAIN}"){
+		     timeout(time: 15, unit: "MINUTES") {
+	                input message: 'Do you want to approve the deployment?', ok: 'Yes'
+	            } 
+		         script {
+				 	sh 'terraform destroy -target=module.nlb -var-file=${VAR_FILE} -auto-approve'
+                     }
+		        }
+             }
+         }
+         stage('plan & destroy Terraform for NLB parameter') {
+           steps {
+		        dir ("${WORKING_DIR_MAIN}"){
+		         script {
+				 	//sh 'export TF_LOG="DEBUG"'
+				 	sh 'terraform plan -target=aws_ssm_parameter.nlb_tg_outputs -var-file=${VAR_FILE}'
+				 	sh 'terraform destroy -target=aws_ssm_parameter.nlb_tg_outputs -var-file=${VAR_FILE} -auto-approve'
+                     }
+             }
+         }
+         }
+         stage('Assume Role and Configure Kubeconfig') {
+             steps {
+                 script {
+                     //Assume the role in Account 1
+                     def roleCreds = sh(
+                         script: """
+                             aws sts assume-role \
+                             --role-arn arn:aws:iam::${AWS_ACCOUNT_ID}:role/${ROLE_NAME} \
+                             --role-session-name jenkinsSession \
+                             --query 'Credentials.[AccessKeyId,SecretAccessKey,SessionToken]' \
+                             --output text
+                         """,
+                         returnStdout: true
+                     ).trim().split()
+ 
+                     def accessKeyId = roleCreds[0]
+                     def secretAccessKey = roleCreds[1]
+                     def sessionToken = roleCreds[2]
+ 
+                     withEnv([
+                         "AWS_ACCESS_KEY_ID=${accessKeyId}",
+                         "AWS_SECRET_ACCESS_KEY=${secretAccessKey}",
+                         "AWS_SESSION_TOKEN=${sessionToken}"
+                     ]) {
+                         Update kubeconfig for the EKS cluster in Account 1
+                         sh "aws iam delete-policy  --policy-name AWSLoadBalancerControllerIAMPolicy"
+                         sh "aws eks list-clusters --region ${REGION}"
+                         sh """
+                             aws eks update-kubeconfig \
+                             --region ${REGION} \
+                             --name ${CLUSTER_NAME} \
+                             --role-arn arn:aws:iam::${AWS_ACCOUNT_ID}:role/${ROLE_NAME}
+                         """
+                          sh 'terraform plan -var-file=prod.tfvars'
+                          sh 'terraform destroy -var-file=prod.tfvars -auto-approve'
+ 
+                         // List pods in all namespaces
+                          sh "kubectl get pods --all-namespaces --kubeconfig /root/.kube/config"
+                     }
+                 }
+             }
+         }
+         stage('kubectl-Test'){
+          steps{
+               sh "kubectl get nodes --kubeconfig /root/.kube/config"
+               sh "kubectl get pods --all-namespaces"
+               sh "kubectl get ns -A"
+
+              } 
+   }
+         stage('plan Terraform for ALB & EKS services') {
+           steps {
+ 		        dir ("${WORKING_DIR_MAIN}"){
+ 		         script {
+ 					sh 'export TF_LOG="DEBUG"'
+ 					sh 'terraform plan -var-file=${VAR_FILE}'
+					
+                     }
+             }
+         }
+         stage('apply Terraform for LB controller & EKS services') {
+           steps {
+		        dir ("${WORKING_DIR_MAIN}"){
+		        timeout(time: 15, unit: "MINUTES") {
+	                input message: 'Do you want to approve the deployment?', ok: 'Yes'
+	            } 
+		         script {
+				 	sh 'export TF_LOG="DEBUG"'
+				 	sh 'terraform destroy -var-file=${VAR_FILE} -auto-approve'
+                     }
+             }
+         }
+         }
+         stage('plan Terraform for deploy') {
+           steps {
+		        dir ("${WORKING_DIR_DEPLOY}"){
+		         script {
+				 	sh 'export TF_LOG="DEBUG"'
+				 	sh 'terraform init'
+				 	sh 'terraform plan -var-file=${VAR_FILE}'
+				 	sh 'terraform destroy -var-file=${VAR_FILE} -auto-approve'
+				 	sh 'terraform plan -target=module.eks-deployment-locations -var-file=${VAR_FILE}'
+					
+                     }
+             }
+         }
+         }
+          
+
+               stage('destroy Terraform for retro deploy') {
+                  steps {
+		           dir ("${WORKING_DIR_DEPLOY}"){
+		             script {
+				 	sh 'export TF_LOG="DEBUG"'
+				 	sh 'terraform destroy -target=module.eks-deployment-retro -var-file=${VAR_FILE} -auto-approve'
+				 	sh 'terraform destroy -target=kubernetes_manifest.target_group_binding-retro-v1-0 -var-file=${VAR_FILE} -auto-approve'
+				 	sh 'terraform destroy -target=kubernetes_manifest.target_group_binding-locations -var-file=${VAR_FILE} -auto-approve'
+                     }
+             }
+         }
+     }
+    
+       stage('apply Terraform for retro deploy') {
+           steps {
+		        dir ("${WORKING_DIR_DEPLOY}"){
+		         script {
+				 	sh 'export TF_LOG="DEBUG"'
+				 	sh 'terraform destroy -target=kubernetes_manifest.target_group_binding-retro-v1-0 -var-file=${VAR_FILE} -auto-approve'
+				 	sh 'terraform apply -target=module.eks-deployment-retro -var-file=${VAR_FILE} -auto-approve'
+				 	sh 'terraform apply -target=kubernetes_manifest.target_group_binding-retro-v1-0 -var-file=${VAR_FILE} -auto-approve'
+					sh 'terraform destroy -target=kubernetes_manifest.target_group_binding-locations -var-file=${VAR_FILE} -auto-approve'
+                     }
+             }
+         }
+     }
+}
+    
+     KIBANA MONITORING
+     stage('Kibana monitoring configurations ') {
+           steps {
+		        dir ("${WORKING_DIR_KIBANA}"){
+		         script {
+				    sh 'export TF_LOG="DEBUG"'
+				    sh 'ls -lat'
+				    sh 'yum install git -y'
+				 	sh "terraform init"
+				 	sh 'terraform fmt'
+				 	sh 'terraform validate'
+				 	sh 'terraform plan -var-file=${VAR_FILE}'
+					sh "terraform destroy -var-file=${VAR_FILE} -auto-approve"
+					
+                     }
+                 }
+             }
+         }
+        
+     stage('Apply Kibana monitoring configurations ') {
+           steps {
+		        dir ("${WORKING_DIR_KIBANA}"){
+		         script {
+					
+				   sh "terraform apply -var-file=${VAR_FILE} -auto-approve"
+					
+                     }
+                 }
+             }
+         }
+    
+    }
+    
+}
+
+//             Block 6 Start
+
+         stage('Initialize Terraform for Parameters') {
+           steps {
+		        dir ("${WORKING_DIR_PARAMETER}"){
+		         script {
+				 	sh 'ls -lat'
+				 	sh 'terraform init'
+				 	sh 'terraform validate'
+				 	sh "terraform plan -var-file=${VAR_FILE}"
+				sh "terraform destroy -var-file=${VAR_FILE} -auto-approve"
+                 }
+             }
+           }    
+         }
+        
+         stage('destroy Terraform for infra Parameters') {
+             steps {
+                 dir ("${WORKING_DIR_PARAMETER}"){
+	      		 Create an Approval Button with a timeout of 15minutes.
+	            timeout(time: 15, unit: "MINUTES") {
+	                input message: 'Do you want to approve the deployment?', ok: 'Yes'
+	           }  
+		        script {
+		            sh "terraform destroy -var-file=${VAR_FILE} -auto-approve"
+				 }
+             }
+         }
+       }
+// Block 6 END
+
+//   Block 7 Start
+
+         stage('plan Terraform for SG') {
+           steps {
+		        dir ("${WORKING_DIR_MAIN}"){
+		         script {
+				 	sh 'export TF_LOG="DEBUG"'
+				 	sh 'terraform plan -target=aws_security_group.db_sg -var-file=${VAR_FILE}'
+				 	sh 'terraform plan -target=aws_security_group.tf-k8s-api-nlb-traffic -var-file=${VAR_FILE}'
+                     }
+		        }
+             }
+         }
+         stage('apply Terraform for SG') {
+           steps {
+		        dir ("${WORKING_DIR_MAIN}"){
+		     timeout(time: 15, unit: "MINUTES") {
+	                input message: 'Do you want to approve the deployment?', ok: 'Yes'
+	            }
+		         script {
+				 	sh 'export TF_LOG="DEBUG"'
+				 	sh 'terraform destroy -target=aws_security_group.db_sg -var-file=${VAR_FILE} -auto-approve'
+				 	sh 'terraform destroy -target=aws_security_group.tf-k8s-api-nlb-traffic -var-file=${VAR_FILE} -auto-approve'
+                     }
+		        }
+             }
+         }
+//  Block 7 END
+
+//Block 8 Start
+
+       
+     stage('plan Terraform for app params') {
+           steps {
+		        dir ("${WORKING_DIR_APP_PARAMETER}"){
+		         script {
+				 	sh 'export TF_LOG="DEBUG"'
+				 	sh 'ls -lat'
+				 	sh 'terraform init'
+				 	sh 'terraform plan -var-file=${VAR_FILE}'
+				 	sh 'terraform destroy -var-file=${VAR_FILE} -auto-approve'
+				 	sh 'terraform plan -target=module.eks-deployment-locations -var-file=${VAR_FILE}'
+					
+                     }
+             }
+         }
+         }
+        
+     stage('Apply Terraform for app params') {
+           steps {
+		        dir ("${WORKING_DIR_APP_PARAMETER}"){
+		         script {
+				 	sh 'terraform apply -var-file=${VAR_FILE} -auto-approve'
+				 	sh 'terraform plan -target=module.eks-deployment-locations -var-file=${VAR_FILE}'
+					
+                     }
+             }
+         }
+         }
+        
+        
+//    SECRETS 
+
+    
+// Block 8 END
+//Block 9 Start
+
+        stage('Initilize Terraform ') {
+          steps {
+		        dir ("${WORKING_DIR_MAIN}"){
+		         script {
+					//sh 'export TF_LOG="DEBUG"'
+					sh 'ls -lat'
+					sh 'yum install git -y'
+					sh "terraform init"
+					sh 'terraform fmt'
+					sh 'terraform validate'
+					sh 'terraform plan -var-file=${VAR_FILE}'
+					sh "terraform destroy -var-file=${VAR_FILE} -auto-approve"
+					
+                    }
+                }
+            }
+        }
+         stage('plan Terraform for VPC') {
+           steps {
+		        dir ("${WORKING_DIR_MAIN}"){
+		         script {
+				 	sh 'export TF_LOG="DEBUG"'
+				 	sh 'terraform plan -target=module.vpc -var-file=${VAR_FILE}'
+				 	sh 'terraform plan -target=aws_ssm_parameter.vpc_and_subnets -var-file=${VAR_FILE}'
+				 	sh 'terraform plan -var-file=prod.tfvars'
+				 	sh 'terraform apply -target=module.namespaces -var-file=prod.tfvars -auto-approve'
+                     }
+             }
+          }
+         }
+         stage('apply Terraform for vpc') {
+           steps {
+		        dir ("${WORKING_DIR_MAIN}"){
+		         timeout(time: 15, unit: "MINUTES") {
+	                input message: 'Do you want to approve the deployment?', ok: 'Yes'
+	            }
+		         script {
+				 	sh 'export TF_LOG="DEBUG"'
+				 	sh 'terraform apply -target=module.vpc -var-file=${VAR_FILE} -auto-approve'
+				 	sh 'terraform apply -target=aws_ssm_parameter.vpc_and_subnets -var-file=${VAR_FILE} -auto-approve'
+					
+                     }
+             }
+          }
+         }
+    } 
+//    Block 9 End
